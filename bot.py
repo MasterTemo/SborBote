@@ -1172,7 +1172,11 @@ async def menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def hide_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type == "private":
         return
-    await update.effective_message.reply_text("В этой группе панель управления отключена.")
+    await update.effective_message.reply_text(
+        "👌 Меню скрыто.",
+        reply_markup=ReplyKeyboardRemove(selective=True),
+        do_quote=True,
+    )
 
 
 async def roulette_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -1480,7 +1484,7 @@ def main():
     app.add_handler(CallbackQueryHandler(gather_click, pattern=r"^gather:\d+:(ready|no)$"))
     app.add_handler(CallbackQueryHandler(gather_close, pattern=r"^gatherclose:\d+$"))
     app.add_handler(MessageHandler(filters.Regex(r"(?i)^/пудж"), pudge))
-    for text, handler in ((BTN_BATTLE, battle_menu), (BTN_WISDOM, wisdom_menu),
+    for text, handler in ((BTN_HIDE, hide_menu), (BTN_BATTLE, battle_menu), (BTN_WISDOM, wisdom_menu),
                           (BTN_TOP, top), (BTN_TODAY, today_cmd), (BTN_HELP, start)):
         app.add_handler(MessageHandler(filters.Text([text]) & filters.ChatType.GROUPS, handler))
     app.add_handler(CallbackQueryHandler(menu_click, pattern=r"^(x|wz|rl|ra|bt):"))
