@@ -5,7 +5,10 @@ import logging
 import asyncio
 import json
 import datetime as dt
+import re
+import tempfile
 from html import escape
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from telegram import (
@@ -18,6 +21,7 @@ from telegram.ext import (
     Application, CommandHandler, MessageHandler, CallbackQueryHandler, TypeHandler,
     ContextTypes, filters,
 )
+import yt_dlp
 
 # ---------- настройки ----------
 TOKEN = os.environ["BOT_TOKEN"]
@@ -404,6 +408,70 @@ async def forget_me(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     )
     db.commit()
     await update.effective_message.reply_text(f"Забыл твои сообщения ({cur.rowcount} шт.). Больше не цитирую... пока ты снова не напишешь.")
+
+
+# ---------- пересылка публичных Instagram Reels из ЛС в активную группу ----------
+MAX_REEL_BYTES = 50 * 1024 * 1024
+INSTAGRAM_URL_RE = re.compile(r"https?://(?:www\.)?(?:instagram\.com|instagr\.am)/[^\s<>]+", re.IGNORECASE)
+
+
+def download_public_reel(url: str, directory: str) -> str:
+    options = {
+        "outtmpl": str(Path(directory) / "reel.%(ext)s"),
+        "format": "best[ext=mp4]/best",
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "max_filesize": MAX_REEL_BYTES,
+    }
+    with yt_dlp.YoutubeDL(options) as downloader:
+        info = downloader.extract_info(url, download=True)
+        path = info.get("filepath") or downloader.prepare_filename(info)
+    if not Path(path).is_file():
+        candidates = list(Path(directory).glob("reel.*"))
+        if not candidates:
+            raise FileNotFoundError("Загрузчик не сохранил видеофайл.")
+        path = str(candidates[0])
+    return path
+
+
+async def instagram_reel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    msg, user = update.effective_message, update.effective_user
+    match = INSTAGRAM_URL_RE.search(msg.text or "")
+    if not match:
+        return
+    url = match.group(0).rstrip(".,!?)")
+    if not re.match(r"(?i)^https?://(?:www\.)?(?:instagram\.com|instagr\.am)/(?:reel|reels|share/reel)/", url):
+        await msg.reply_text("Пока принимаю только ссылки на Instagram Reels.")
+        return
+    target_chat = await selected_chat(update)
+    if target_chat is None:
+        return
+
+    status = await msg.reply_text("⏬ Пробую скачать Reel…")
+    try:
+        with tempfile.TemporaryDirectory(prefix="jopka_reel_") as directory:
+            path = await asyncio.to_thread(download_public_reel, url, directory)
+            size = Path(path).stat().st_size
+            if size > MAX_REEL_BYTES:
+                await status.edit_text("Видео больше лимита Telegram в 50 МБ, отправить его не получилось.")
+                return
+            with open(path, "rb") as video:
+                await ctx.bot.send_video(
+                    chat_id=target_chat,
+                    video=video,
+                    filename=Path(path).name,
+                    caption=f"🎬 Reel от {escape(user.full_name)}",
+                    parse_mode=ParseMode.HTML,
+                    supports_streaming=True,
+                )
+        await status.edit_text("Готово — видео отправлено в выбранный чат.")
+    except Exception as exc:
+        logging.info("Не удалось скачать или отправить Instagram Reel: %s", exc)
+        await status.edit_text(
+            "Не получилось скачать этот Reel. Он может быть приватным, недоступным для загрузки "
+            "или Instagram мог изменить страницу. Попробуй прислать видеофайл напрямую."
+        )
 
 
 # ---------- батл: камень-ножницы-бумага ----------
@@ -1322,6 +1390,7 @@ def help_text() -> str:
         "\n"
         "Напиши /chat в каждой группе, затем в ЛС нажми /chat и выбери активную. Баланс и лимиты отдельные для каждой группы.\n"
         "В общем чате остаются топы, батлы, боссы и мудрости.\n"
+        "Ссылку на публичный Instagram Reel можно прислать сюда — бот попробует отправить видео в выбранную группу.\n"
         "\n"
         "🎲 <b>Я справлюсь</b> — раз в сутки\n"
         "В ЛС: <code>/spravlyus</code> — получаешь от 1 до 100, они копятся навсегда. "
@@ -1501,6 +1570,10 @@ def main():
     app.add_handler(CommandHandler(["roulette", "ruletka"], roulette))
     app.add_handler(MessageHandler(filters.Regex(r"(?i)^/рулетка"), roulette))
     app.add_handler(CallbackQueryHandler(battle_click, pattern=r"^rps:"))
+    app.add_handler(MessageHandler(
+        filters.Regex(r"(?i)https?://(?:www\.)?(?:instagram\.com|instagr\.am)/") & filters.ChatType.PRIVATE,
+        instagram_reel,
+    ))
     # любое другое сообщение в личке — показать справку (стоит последним, чтобы не перехватывать команды)
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE, start))
     app.add_handler(TypeHandler(Update, track_user), group=-1)   # раньше всех остальных
