@@ -106,9 +106,14 @@ def group_contexts(user_id: int) -> list[tuple[int, str]]:
     ).fetchall()
 
 
-def context_keyboard(user_id: int, chats: list[tuple[int, str]]) -> InlineKeyboardMarkup:
+def context_keyboard(
+    user_id: int, chats: list[tuple[int, str]], selected_id: int | None = None,
+) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton((title or str(chat_id))[:50], callback_data=f"ctx:{user_id}:{chat_id}")]
+        [InlineKeyboardButton(
+            ("✅ " if chat_id == selected_id else "") + (title or str(chat_id))[:47],
+            callback_data=f"ctx:{user_id}:{chat_id}",
+        )]
         for chat_id, title in chats
     ])
 
@@ -152,11 +157,16 @@ async def context_click(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def chat_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     chat, msg, user = update.effective_chat, update.effective_message, update.effective_user
     if chat.type == "private":
-        target_chat = await selected_chat(update)
-        if target_chat is not None:
-            row = db.execute("SELECT chat_title FROM user_chats WHERE chat_id=? AND user_id=?",
-                             (target_chat, user.id)).fetchone()
-            await msg.reply_text(f"Текущая группа: {escape(row[0] or str(target_chat))}")
+        chats = group_contexts(user.id)
+        if not chats:
+            await msg.reply_text("Пока не вижу привязанных групп. Напиши /chat в каждой группе, где хочешь играть.")
+            return
+        row = db.execute("SELECT chat_id FROM dm_context WHERE user_id=?", (user.id,)).fetchone()
+        selected_id = row[0] if row else None
+        await msg.reply_text(
+            "Выбери группу для личных команд. Лимиты и баланс ведутся отдельно в каждой:",
+            reply_markup=context_keyboard(user.id, chats, selected_id),
+        )
         return
     db.execute("INSERT OR IGNORE INTO chats VALUES (?)", (chat.id,))
     db.execute("INSERT OR REPLACE INTO user_chats VALUES (?,?,?,?)",
@@ -1116,7 +1126,7 @@ def help_text() -> str:
         f"🍑 <b>Бот «{UNIT}»</b>\n"
         "Личные накопления, броски, Пудж и рулетка работают в ЛС. Баланс отдельный для каждой группы.\n"
         "\n"
-        "Сначала напиши /chat в группе, затем открой ЛС бота. Если бот знает несколько групп, выбери нужную.\n"
+        "Напиши /chat в каждой группе, затем в ЛС нажми /chat и выбери активную. Баланс и лимиты отдельные для каждой группы.\n"
         "В общем чате остаются топы, батлы, боссы и мудрости.\n"
         "\n"
         "🎲 <b>Я справлюсь</b> — раз в сутки\n"
@@ -1164,8 +1174,12 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if private:
         chats = group_contexts(update.effective_user.id)
         selection = ""
+        active = db.execute("SELECT chat_id FROM dm_context WHERE user_id=?",
+                            (update.effective_user.id,)).fetchone()
+        active_id = active[0] if active else None
         if len(chats) > 1:
-            selection = "\nВыбери группу для личных команд:"
+            selected = next((title for chat_id, title in chats if chat_id == active_id), None)
+            selection = f"\nАктивная группа: <b>{escape(selected or 'не выбрана')}</b>. Сменить: /chat."
         elif len(chats) == 1:
             db.execute("INSERT OR REPLACE INTO dm_context VALUES (?,?)", (update.effective_user.id, chats[0][0]))
             db.commit()
@@ -1173,7 +1187,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         else:
             selection = "\nЧтобы привязать группу, напиши в ней /chat."
         await msg.reply_text(help_text() + selection, parse_mode=ParseMode.HTML,
-                             reply_markup=context_keyboard(update.effective_user.id, chats) if len(chats) > 1 else None)
+                             reply_markup=context_keyboard(update.effective_user.id, chats, active_id) if len(chats) > 1 else None)
         return
     await msg.reply_text(help_text(), parse_mode=ParseMode.HTML, do_quote=True)
 
