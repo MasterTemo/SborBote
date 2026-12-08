@@ -8,7 +8,8 @@ from html import escape
 from zoneinfo import ZoneInfo
 
 from telegram import (
-    Update, BotCommand, MessageEntity, InlineKeyboardButton, InlineKeyboardMarkup,
+    Update, BotCommand, BotCommandScopeAllGroupChats, BotCommandScopeAllPrivateChats,
+    MessageEntity, InlineKeyboardButton, InlineKeyboardMarkup,
     ReplyKeyboardMarkup, ReplyKeyboardRemove,
 )
 from telegram.constants import ParseMode
@@ -21,7 +22,7 @@ from telegram.ext import (
 TOKEN = os.environ["BOT_TOKEN"]
 TZ = ZoneInfo("Europe/Moscow")
 REPORT_TIME = dt.time(21, 0, tzinfo=TZ)   # когда слать ежедневный лидерборд
-DB_PATH = os.environ.get("DB_PATH", "stats.db")
+DB_PATH = os.environ.get("DB_PATH", "/data/stats.db" if os.path.isdir("/data") else "stats.db")
 UNIT = "хуев в жопе"
 MEDALS = ["🥇", "🥈", "🥉"]
 # Чьи сообщения брать для /мудрость по умолчанию: username (без @) или числовой user_id.
@@ -35,6 +36,9 @@ ROULETTE_COLOR_X = 2  # выплата за угаданный цвет (ста�
 ROULETTE_ZERO_X = 5   # выплата за зеро (ставка × 5)
 ROULETTE_DAILY = 3    # сколько круток в сутки на человека
 PUDGE_MIN, PUDGE_MAX = 1, 10   # сколько может вытащить хук (раз в сутки)
+ANNOUNCE_ROLL_MIN = 60          # публиковать особенно удачный ежедневный бросок
+ANNOUNCE_PUDGE_MIN = 7          # публиковать особенно удачный хук Пуджа
+ANNOUNCE_ROULETTE_DELTA = 25    # публиковать крупный выигрыш или проигрыш
 BOSS_TIME = dt.time(21, 0, tzinfo=TZ)   # босс приходит по субботам в это время
 BOSS_DAYS = (6,)        # дни недели: 0 = воскресенье … 6 = суббота
 BOSS_DURATION = 3600    # секунд на то, чтобы завалить босса
@@ -67,15 +71,99 @@ CREATE TABLE IF NOT EXISTS kb_carriers (chat_id INTEGER, user_id INTEGER, messag
 CREATE TABLE IF NOT EXISTS battles (
     chat_id INTEGER, day TEXT, p1 INTEGER, p2 INTEGER, winner INTEGER, amount INTEGER
 );
+CREATE TABLE IF NOT EXISTS user_chats (
+    chat_id INTEGER, user_id INTEGER, chat_title TEXT NOT NULL DEFAULT '', last_seen TEXT,
+    PRIMARY KEY (chat_id, user_id)
+);
+CREATE TABLE IF NOT EXISTS dm_context (
+    user_id INTEGER PRIMARY KEY, chat_id INTEGER NOT NULL
+);
 """)
 # подтянуть ники тех, кто уже писал в чат до появления таблицы users
 db.execute("""INSERT OR IGNORE INTO users
               SELECT user_id, username, name FROM messages GROUP BY user_id""")
+# Сохранить выбор групп и для пользователей, уже знакомых старой версии бота.
+db.execute("""INSERT OR IGNORE INTO user_chats(chat_id, user_id, chat_title)
+              SELECT chat_id, user_id, CAST(chat_id AS TEXT) FROM (
+                SELECT chat_id, user_id FROM messages
+                UNION SELECT chat_id, user_id FROM rolls
+                UNION SELECT chat_id, user_id FROM adjustments
+                UNION SELECT chat_id, p1 FROM battles
+                UNION SELECT chat_id, p2 FROM battles
+              )""")
+db.execute("INSERT OR IGNORE INTO chats(chat_id) SELECT DISTINCT chat_id FROM user_chats")
 db.commit()
 
 
 def today() -> str:
     return dt.datetime.now(TZ).date().isoformat()
+
+
+def group_contexts(user_id: int) -> list[tuple[int, str]]:
+    return db.execute(
+        "SELECT chat_id, chat_title FROM user_chats WHERE user_id=? ORDER BY last_seen DESC, chat_title",
+        (user_id,),
+    ).fetchall()
+
+
+def context_keyboard(user_id: int, chats: list[tuple[int, str]]) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton((title or str(chat_id))[:50], callback_data=f"ctx:{user_id}:{chat_id}")]
+        for chat_id, title in chats
+    ])
+
+
+async def selected_chat(update: Update) -> int | None:
+    """Выбирает групповой баланс, к которому привязаны ЛС-команды пользователя."""
+    user, msg = update.effective_user, update.effective_message
+    row = db.execute("SELECT chat_id FROM dm_context WHERE user_id=?", (user.id,)).fetchone()
+    chats = group_contexts(user.id)
+    valid_ids = {chat_id for chat_id, _ in chats}
+    if row and row[0] in valid_ids:
+        return row[0]
+    if not chats:
+        await msg.reply_text("Сначала напиши /chat в нужной группе, потом открой ЛС бота и повтори команду.")
+        return None
+    if len(chats) == 1:
+        db.execute("INSERT OR REPLACE INTO dm_context VALUES (?,?)", (user.id, chats[0][0]))
+        db.commit()
+        return chats[0][0]
+    await msg.reply_text("Для какой группы выполнить команду?", reply_markup=context_keyboard(user.id, chats))
+    return None
+
+
+async def context_click(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    _, owner_id, chat_id = q.data.split(":")
+    if q.from_user.id != int(owner_id):
+        await q.answer("Это не твой выбор 👀", show_alert=True)
+        return
+    if not db.execute("SELECT 1 FROM user_chats WHERE chat_id=? AND user_id=?", (int(chat_id), q.from_user.id)).fetchone():
+        await q.answer("Эта группа больше не доступна.", show_alert=True)
+        return
+    db.execute("INSERT OR REPLACE INTO dm_context VALUES (?,?)", (q.from_user.id, int(chat_id)))
+    db.commit()
+    await q.answer("Группа выбрана")
+    row = db.execute("SELECT chat_title FROM user_chats WHERE chat_id=? AND user_id=?",
+                     (int(chat_id), q.from_user.id)).fetchone()
+    await q.edit_message_text(f"Готово. Личные команды теперь работают для группы: {escape(row[0] or str(chat_id))}.")
+
+
+async def chat_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    chat, msg, user = update.effective_chat, update.effective_message, update.effective_user
+    if chat.type == "private":
+        target_chat = await selected_chat(update)
+        if target_chat is not None:
+            row = db.execute("SELECT chat_title FROM user_chats WHERE chat_id=? AND user_id=?",
+                             (target_chat, user.id)).fetchone()
+            await msg.reply_text(f"Текущая группа: {escape(row[0] or str(target_chat))}")
+        return
+    db.execute("INSERT OR IGNORE INTO chats VALUES (?)", (chat.id,))
+    db.execute("INSERT OR REPLACE INTO user_chats VALUES (?,?,?,?)",
+               (chat.id, user.id, chat.title or str(chat.id), today()))
+    db.execute("INSERT OR REPLACE INTO dm_context VALUES (?,?)", (user.id, chat.id))
+    db.commit()
+    await msg.reply_text("Готово. Открой ЛС бота — накопления и рулетка теперь доступны там.")
 
 
 def time_to_reset() -> str:
@@ -115,12 +203,17 @@ def comment(v: int) -> str:
 # ---------- команды ----------
 async def spravlyus(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     msg, user, chat = update.effective_message, update.effective_user, update.effective_chat
+    if chat.type != "private":
+        await msg.reply_text("🎲 Управление накоплениями — в ЛС боту. Открой бота и нажми /start.")
+        return
+    target_chat = await selected_chat(update)
+    if target_chat is None:
+        return
     name = user.full_name
-    db.execute("INSERT OR IGNORE INTO chats VALUES (?)", (chat.id,))
 
     row = db.execute(
         "SELECT value FROM rolls WHERE chat_id=? AND user_id=? AND day=?",
-        (chat.id, user.id, today()),
+        (target_chat, user.id, today()),
     ).fetchone()
     if row:
         await msg.reply_text(
@@ -131,15 +224,19 @@ async def spravlyus(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     v = random.randint(1, 100)
-    db.execute("INSERT INTO rolls VALUES (?,?,?,?,?)", (chat.id, user.id, name, today(), v))
+    db.execute("INSERT INTO rolls VALUES (?,?,?,?,?)", (target_chat, user.id, name, today(), v))
     db.commit()
-    total = user_total(chat.id, user.id)
+    total = user_total(target_chat, user.id)
 
     await msg.reply_text(
         f"У <b>{escape(name)}</b> {v} {UNIT}! {comment(v)}\n"
         f"Всего за всё время: <b>{total}</b>",
         parse_mode=ParseMode.HTML,
     )
+    if v >= ANNOUNCE_ROLL_MIN:
+        await ctx.bot.send_message(target_chat,
+            f"🎲 <b>{escape(name)}</b> выбросил(а) <b>{v}</b> — {comment(v)}",
+            parse_mode=ParseMode.HTML)
 
 
 def leaderboard_text(chat_id: int) -> str | None:
@@ -190,11 +287,17 @@ def today_text(chat_id: int) -> str:
 
 
 async def top(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    text = leaderboard_text(update.effective_chat.id) or "Пока никто не справлялся. Будь первым: /spravlyus"
+    if update.effective_chat.type == "private":
+        await update.effective_message.reply_text("Топы вызываются в общем чате: /top или /today.")
+        return
+    text = leaderboard_text(update.effective_chat.id) or "Пока никто не справлялся. Накопить можно в ЛС боту: /chat в группе, затем /spravlyus в ЛС."
     await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML)
 
 
 async def today_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat.type == "private":
+        await update.effective_message.reply_text("Итоги дня доступны в общем чате: /today.")
+        return
     await update.effective_message.reply_text(today_text(update.effective_chat.id), parse_mode=ParseMode.HTML)
 
 
@@ -258,13 +361,22 @@ def wisdom_text(chat_id: int, target: tuple[str, tuple] | None) -> str:
 
 async def wisdom(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     msg = update.effective_message
+    if update.effective_chat.type == "private":
+        await msg.reply_text("Мудрость вызывается в общем чате: /мудрость.")
+        return
     await msg.reply_text(wisdom_text(msg.chat_id, pick_target(update)), parse_mode=ParseMode.HTML)
 
 
 async def forget_me(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat.type != "private":
+        await update.effective_message.reply_text("Управление сохранёнными сообщениями — в ЛС боту: /zabud.")
+        return
+    target_chat = await selected_chat(update)
+    if target_chat is None:
+        return
     cur = db.execute(
         "DELETE FROM messages WHERE chat_id=? AND user_id=?",
-        (update.effective_chat.id, update.effective_user.id),
+        (target_chat, update.effective_user.id),
     )
     db.commit()
     await update.effective_message.reply_text(f"Забыл твои сообщения ({cur.rowcount} шт.). Больше не цитирую... пока ты снова не напишешь.")
@@ -278,13 +390,18 @@ _battle_seq = 0
 
 
 async def track_user(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    """Запоминает ник → user_id, чтобы можно было вызвать на батл по @нику."""
+    """Запоминает пользователя и группы, чтобы ЛС-команды знали нужный баланс."""
     u = update.effective_user
     if u and not u.is_bot:
         db.execute(
             "INSERT INTO users VALUES (?,?,?) ON CONFLICT(user_id) DO UPDATE SET username=excluded.username, name=excluded.name",
             (u.id, (u.username or "").lower(), u.full_name),
         )
+        chat = update.effective_chat
+        if chat and chat.type in ("group", "supergroup"):
+            db.execute("INSERT OR IGNORE INTO chats VALUES (?)", (chat.id,))
+            db.execute("INSERT OR REPLACE INTO user_chats VALUES (?,?,?,?)",
+                       (chat.id, u.id, chat.title or str(chat.id), today()))
         db.commit()
 
 
@@ -535,15 +652,28 @@ async def do_spin(target_msg, chat_id: int, user_id: int, name: str, amount: int
         f"Круток сегодня осталось: {ROULETTE_DAILY - spins_today - 1}",
         parse_mode=ParseMode.HTML,
     )
+    if abs(delta) >= ANNOUNCE_ROULETTE_DELTA:
+        result = f"выиграл(а) <b>+{delta}</b>" if delta > 0 else f"проиграл(а) <b>{abs(delta)}</b>"
+        await target_msg.get_bot().send_message(
+            chat_id,
+            f"🎰 <b>{escape(name)}</b> в рулетке {result} {UNIT}.",
+            parse_mode=ParseMode.HTML,
+        )
 
 
 async def roulette(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     msg, user, chat = update.effective_message, update.effective_user, update.effective_chat
+    if chat.type != "private":
+        await msg.reply_text("🎰 Рулетка доступна только в ЛС боту. Открой бота и используй /roulette.")
+        return
+    target_chat = await selected_chat(update)
+    if target_chat is None:
+        return
     amount_s, bet = parse_bet((msg.text or "").split()[1:])
     if amount_s is None or bet is None:
         await roulette_menu(update, ctx)   # без параметров — показываем кнопки
         return
-    chk = roulette_check(chat.id, user.id)
+    chk = roulette_check(target_chat, user.id)
     if isinstance(chk, str):
         await msg.reply_text(chk, parse_mode=ParseMode.HTML)
         return
@@ -556,7 +686,7 @@ async def roulette(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text(f"У тебя всего <b>{balance}</b>, в долг не играем.", parse_mode=ParseMode.HTML)
         return
     spin_msg = await msg.reply_text("🎰 …")
-    await do_spin(spin_msg, chat.id, user.id, user.full_name, amount, bet, spins_today)
+    await do_spin(spin_msg, target_chat, user.id, user.full_name, amount, bet, spins_today)
 
 
 # ---------- помощь от Пуджа: хук раз в сутки ----------
@@ -581,9 +711,15 @@ def pudge_line(v: int) -> str:
 
 async def pudge(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     msg, user, chat = update.effective_message, update.effective_user, update.effective_chat
+    if chat.type != "private":
+        await msg.reply_text("🪝 Пудж доступен только в ЛС боту. Открой бота и используй /pudge.")
+        return
+    target_chat = await selected_chat(update)
+    if target_chat is None:
+        return
     used = db.execute(
         "SELECT delta FROM adjustments WHERE chat_id=? AND user_id=? AND day=? AND reason='pudge'",
-        (chat.id, user.id, today()),
+        (target_chat, user.id, today()),
     ).fetchone()
     if used:
         await msg.reply_text(
@@ -595,7 +731,7 @@ async def pudge(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     v = random.randint(PUDGE_MIN, PUDGE_MAX)
     # записываем сразу, чтобы двойной клик во время анимации не дал второй хук
-    db.execute("INSERT INTO adjustments VALUES (?,?,?,?,?)", (chat.id, user.id, today(), v, "pudge"))
+    db.execute("INSERT INTO adjustments VALUES (?,?,?,?,?)", (target_chat, user.id, today(), v, "pudge"))
     db.commit()
 
     anim = await msg.reply_text(HOOK_FRAMES[0])
@@ -610,9 +746,13 @@ async def pudge(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         f"🪝 <b>Пудж пришёл на помощь!</b> Улов для {escape(user.full_name)}:\n\n"
         f"{'🍆' * v}\n\n"
         f"Вытащено: <b>+{v}</b> {UNIT}. {pudge_line(v)}\n"
-        f"Всего теперь: <b>{user_total(chat.id, user.id)}</b>",
+        f"Всего теперь: <b>{user_total(target_chat, user.id)}</b>",
         parse_mode=ParseMode.HTML,
     )
+    if v >= ANNOUNCE_PUDGE_MIN:
+        await ctx.bot.send_message(target_chat,
+            f"🪝 <b>{escape(user.full_name)}</b> вытянул(а) Пуджем <b>+{v}</b> {UNIT}! {pudge_line(v)}",
+            parse_mode=ParseMode.HTML)
 
 
 # ---------- рейд-босс по субботам ----------
@@ -826,29 +966,24 @@ async def menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type == "private":
         await start(update, ctx)
         return
-    cmd, chat_id, uid = update.effective_message, update.effective_chat.id, update.effective_user.id
-    old = _old_carrier(chat_id, uid)
-    # ответ цитатой: selective-клавиатура покажется только автору команды
-    carrier = await cmd.reply_text("🎛", reply_markup=MAIN_KEYBOARD, do_quote=True)
-    db.execute("INSERT OR REPLACE INTO kb_carriers VALUES (?,?,?)", (chat_id, uid, carrier.message_id))
-    db.commit()
-    ctx.job_queue.run_once(_cleanup, KEYBOARD_CLEANUP_DELAY, data=(chat_id, [cmd.message_id, *old]))
+    await update.effective_message.reply_text("Управление накоплениями переехало в ЛС. Открой бота и нажми /start.")
 
 
 async def hide_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type == "private":
         return
-    cmd, chat_id, uid = update.effective_message, update.effective_chat.id, update.effective_user.id
-    old = _old_carrier(chat_id, uid)
-    db.execute("DELETE FROM kb_carriers WHERE chat_id=? AND user_id=?", (chat_id, uid))
-    db.commit()
-    carrier = await cmd.reply_text("👌", reply_markup=ReplyKeyboardRemove(selective=True), do_quote=True)
-    ctx.job_queue.run_once(_cleanup, KEYBOARD_CLEANUP_DELAY, data=(chat_id, [cmd.message_id, carrier.message_id, *old]))
+    await update.effective_message.reply_text("В этой группе панель управления отключена.")
 
 
 async def roulette_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     msg, user, chat = update.effective_message, update.effective_user, update.effective_chat
-    chk = roulette_check(chat.id, user.id)
+    if chat.type != "private":
+        await msg.reply_text("🎰 Рулетка доступна только в ЛС боту. Открой бота и используй /roulette.")
+        return
+    target_chat = await selected_chat(update)
+    if target_chat is None:
+        return
+    chk = roulette_check(target_chat, user.id)
     if isinstance(chk, str):
         await msg.reply_text(chk, parse_mode=ParseMode.HTML)
         return
@@ -894,6 +1029,18 @@ async def menu_click(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     parts = q.data.split(":")
     kind, clicker = parts[0], q.from_user
     chat_id = q.message.chat.id
+    if kind in ("rl", "ra") and q.message.chat.type != "private":
+        await q.answer("Рулетка доступна только в ЛС боту.", show_alert=True)
+        return
+    if q.message.chat.type == "private":
+        row = db.execute("SELECT chat_id FROM dm_context WHERE user_id=?", (clicker.id,)).fetchone()
+        if not row:
+            await q.answer("Сначала привяжи группу командой /chat.", show_alert=True)
+            return
+        chat_id = row[0]
+        if kind == "wz":
+            await q.answer("Мудрость вызывается в общем чате.", show_alert=True)
+            return
 
     # меню, привязанные к конкретному человеку
     if kind in ("x", "rl", "ra", "bt"):
@@ -967,20 +1114,17 @@ def help_text() -> str:
     t = REPORT_TIME.strftime("%H:%M")
     return (
         f"🍑 <b>Бот «{UNIT}»</b>\n"
-        "Копи хуи, отжимай их у друзей, проигрывай в рулетку и попадай в лидерборд. "
-        "Всё работает в групповом чате, у каждого чата своя статистика.\n"
+        "Личные накопления, броски, Пудж и рулетка работают в ЛС. Баланс отдельный для каждой группы.\n"
         "\n"
-        "👇 <b>Проще всего — кнопками.</b> Напиши в чате /menu — под полем ввода появится твоя личная панель "
-        "(у остальных она не появится, каждый включает себе сам). Убрать — кнопка «🙈 Скрыть меню» или /skryt. "
-        "Рулетка, батл и мудрость открывают меню: цвет и ставку, соперника или автора цитаты выбираешь кнопками. "
-        "Команды ниже тоже работают.\n"
+        "Сначала напиши /chat в группе, затем открой ЛС бота. Если бот знает несколько групп, выбери нужную.\n"
+        "В общем чате остаются топы, батлы, боссы и мудрости.\n"
         "\n"
         "🎲 <b>Я справлюсь</b> — раз в сутки\n"
-        "<code>/я справлюсь</code> (или /spravlyus) — получаешь от 1 до 100, они копятся навсегда. "
+        "В ЛС: <code>/spravlyus</code> — получаешь от 1 до 100, они копятся навсегда. "
         "Повторно — только после полуночи по Москве, бот скажет, сколько ждать.\n"
         "\n"
         "🪝 <b>Помощь от Пуджа</b> — раз в сутки, в дополнение к «Я справлюсь»\n"
-        f"<code>/пудж</code> (или /pudge) — Пудж закидывает хук и вытаскивает тебе от {PUDGE_MIN} до {PUDGE_MAX}.\n"
+        f"В ЛС: <code>/pudge</code> — Пудж закидывает хук и вытаскивает тебе от {PUDGE_MIN} до {PUDGE_MAX}.\n"
         "\n"
         "⚔️ <b>Батл</b> — раз в сутки\n"
         "<code>/батл @ник</code> (или ответь командой на сообщение соперника) — "
@@ -990,7 +1134,7 @@ def help_text() -> str:
         f"Если за {BATTLE_TIMEOUT // 60} мин кто-то не выбрал — батл отменяется без штрафа.\n"
         "\n"
         f"🎰 <b>Рулетка</b> — {ROULETTE_DAILY} крутки в сутки\n"
-        "<code>/рулетка 5 красное</code> — ставка на 🔴 красное или ⚫️ чёрное "
+        "В ЛС: <code>/roulette 5 red</code> — ставка на 🔴 красное или ⚫️ чёрное "
         f"(×{ROULETTE_COLOR_X}) или на 🟢 зеро (×{ROULETTE_ZERO_X}). "
         "Вместо числа можно <code>все</code> — ва-банк. В долг не играем.\n"
         "\n"
@@ -998,7 +1142,7 @@ def help_text() -> str:
         "<code>/мудрость</code> — случайная цитата мудреца чата.\n"
         "<code>/мудрость от @ник</code> (или ответом на сообщение) — цитата конкретного человека.\n"
         "Бот запоминает сообщения чата (длиннее 15 символов) после своего запуска — "
-        "старую историю он не видит. <code>/zabud</code> — удалить все свои сохранённые сообщения.\n"
+        "старую историю он не видит. <code>/zabud</code> в ЛС — удалить свои сообщения из выбранной группы.\n"
         "\n"
         "👹 <b>Рейд-босс</b> — каждую субботу в 21:00\n"
         f"Приходит босс с HP от {BOSS_HP_MIN}% до {BOSS_HP_MAX}% всех хуев чата (каждый раз по-разному). Жмёшь «💥 Пизда тебе!» и бьёшь всем своим запасом, "
@@ -1009,16 +1153,29 @@ def help_text() -> str:
         "🏆 <b>Статистика</b>\n"
         "/top — лидерборд за всё время (броски + батлы + рулетка)\n"
         "/today — итоги дня\n"
+        f"Громкие результаты: бросок от {ANNOUNCE_ROLL_MIN}, Пудж от {ANNOUNCE_PUDGE_MIN}, рулетка от ±{ANNOUNCE_ROULETTE_DELTA} — бот сообщит о них в группу.\n"
         f"Каждый день в <b>{t}</b> бот сам присылает в чат итоги дня и лидерборд."
     )
 
 
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     private = update.effective_chat.type == "private"
-    await update.effective_message.reply_text(
-        help_text(), parse_mode=ParseMode.HTML,
-        reply_markup=None if private else MAIN_KEYBOARD, do_quote=not private,
-    )
+    msg = update.effective_message
+    if private:
+        chats = group_contexts(update.effective_user.id)
+        selection = ""
+        if len(chats) > 1:
+            selection = "\nВыбери группу для личных команд:"
+        elif len(chats) == 1:
+            db.execute("INSERT OR REPLACE INTO dm_context VALUES (?,?)", (update.effective_user.id, chats[0][0]))
+            db.commit()
+            selection = f"\nТекущая группа: <b>{escape(chats[0][1] or str(chats[0][0]))}</b>"
+        else:
+            selection = "\nЧтобы привязать группу, напиши в ней /chat."
+        await msg.reply_text(help_text() + selection, parse_mode=ParseMode.HTML,
+                             reply_markup=context_keyboard(update.effective_user.id, chats) if len(chats) > 1 else None)
+        return
+    await msg.reply_text(help_text(), parse_mode=ParseMode.HTML, do_quote=True)
 
 
 # ---------- ежедневная рассылка ----------
@@ -1041,7 +1198,7 @@ async def clear_shared_keyboard(app: Application):
         try:
             await app.bot.send_message(
                 chat_id,
-                "🔧 Обновление: панель кнопок теперь у каждого своя. Хочешь кнопки — напиши /menu",
+                "🔧 Управление накоплениями переехало в ЛС боту. Напиши /chat здесь, затем открой бота.",
                 reply_markup=ReplyKeyboardRemove(),
             )
         except Exception as e:
@@ -1055,17 +1212,22 @@ async def post_init(app: Application):
     BOT_USERNAME = (app.bot.username or "").lower()
     await clear_shared_keyboard(app)
     await app.bot.set_my_commands([
-        BotCommand("menu", "Включить мою панель кнопок"),
-        BotCommand("skryt", "Убрать мою панель кнопок"),
+        BotCommand("start", "Помощь и подключение группы"),
+        BotCommand("chat", "Привязать группу к ЛС"),
         BotCommand("spravlyus", "Я справлюсь (раз в день)"),
-        BotCommand("pudge", "Помощь от Пуджа: хук на 1–10 (раз в день)"),
+        BotCommand("pudge", "Пудж (раз в день)"),
+        BotCommand("roulette", "Рулетка"),
+        BotCommand("zabud", "Удалить мои сохранённые сообщения"),
+    ], scope=BotCommandScopeAllPrivateChats())
+    await app.bot.set_my_commands([
+        BotCommand("start", "Помощь"),
+        BotCommand("chat", "Привязать группу к ЛС"),
         BotCommand("top", "Лидерборд за всё время"),
         BotCommand("today", "Итоги дня"),
         BotCommand("mudrost", "Случайная мудрость из чата"),
-        BotCommand("zabud", "Удалить мои сохранённые сообщения"),
         BotCommand("battle", "Вызвать на батл: /battle @ник"),
-        BotCommand("roulette", "Рулетка: /roulette 5 red | black | zero"),
-    ])
+        BotCommand("boss", "Призвать босса (админы)"),
+    ], scope=BotCommandScopeAllGroupChats())
 
 
 def main():
@@ -1073,13 +1235,15 @@ def main():
     app.add_handler(CommandHandler(["start", "help"], start))
     app.add_handler(CommandHandler("menu", menu))
     app.add_handler(CommandHandler(["skryt", "hide"], hide_menu))
-    # кнопки нижней клавиатуры
+    app.add_handler(CommandHandler("chat", chat_link))
+    app.add_handler(CallbackQueryHandler(context_click, pattern=r"^ctx:"))
+    # Команды накоплений доступны только в ЛС.
     app.add_handler(CommandHandler("pudge", pudge))
     app.add_handler(CommandHandler("boss", boss_cmd))
     app.add_handler(CallbackQueryHandler(boss_click, pattern=r"^boss:"))
     app.add_handler(MessageHandler(filters.Regex(r"(?i)^/пудж"), pudge))
-    for text, handler in ((BTN_HIDE, hide_menu), (BTN_PUDGE, pudge), (BTN_ROLL, spravlyus), (BTN_ROUL, roulette_menu), (BTN_BATTLE, battle_menu),
-                          (BTN_WISDOM, wisdom_menu), (BTN_TOP, top), (BTN_TODAY, today_cmd), (BTN_HELP, start)):
+    for text, handler in ((BTN_BATTLE, battle_menu), (BTN_WISDOM, wisdom_menu),
+                          (BTN_TOP, top), (BTN_TODAY, today_cmd), (BTN_HELP, start)):
         app.add_handler(MessageHandler(filters.Text([text]) & filters.ChatType.GROUPS, handler))
     app.add_handler(CallbackQueryHandler(menu_click, pattern=r"^(x|wz|rl|ra|bt):"))
     app.add_handler(CommandHandler(["spravlyus", "ya"], spravlyus))
