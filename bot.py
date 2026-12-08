@@ -22,7 +22,7 @@ from telegram.ext import (
 TOKEN = os.environ["BOT_TOKEN"]
 TZ = ZoneInfo("Europe/Moscow")
 REPORT_TIME = dt.time(21, 0, tzinfo=TZ)   # когда слать ежедневный лидерборд
-DB_PATH = os.environ.get("DB_PATH", "/data/stats.db" if os.path.isdir("/data") else "stats.db")
+DB_PATH = os.environ.get("DB_PATH", "/data/stats.db")
 UNIT = "хуев в жопе"
 MEDALS = ["🥇", "🥈", "🥉"]
 # Чьи сообщения брать для /мудрость по умолчанию: username (без @) или числовой user_id.
@@ -50,7 +50,14 @@ BOSS_LOSS_AFK = 20      # −% тем, кто не вписался, при по
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
 # ---------- база ----------
-db = sqlite3.connect(DB_PATH, check_same_thread=False)
+try:
+    os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
+    db = sqlite3.connect(DB_PATH, check_same_thread=False)
+except (OSError, sqlite3.Error) as exc:
+    raise RuntimeError(
+        f"Не удалось открыть SQLite по пути {DB_PATH!r}. Проверь, что каталог доступен для записи "
+        "и совпадает с run.persistenceMount в amvera.yml."
+    ) from exc
 db.executescript("""
 CREATE TABLE IF NOT EXISTS rolls (
     chat_id INTEGER, user_id INTEGER, name TEXT, day TEXT, value INTEGER,
