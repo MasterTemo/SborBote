@@ -3,6 +3,7 @@ import random
 import sqlite3
 import logging
 import asyncio
+import json
 import datetime as dt
 from html import escape
 from zoneinfo import ZoneInfo
@@ -85,6 +86,12 @@ CREATE TABLE IF NOT EXISTS user_chats (
 CREATE TABLE IF NOT EXISTS dm_context (
     user_id INTEGER PRIMARY KEY, chat_id INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS gathers (
+    gather_id INTEGER PRIMARY KEY, chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL,
+    owner INTEGER NOT NULL, title TEXT NOT NULL, chat_title TEXT NOT NULL,
+    status_json TEXT NOT NULL, names_json TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_active_gather_chat ON gathers(chat_id) WHERE active=1;
 """)
 # подтянуть ники тех, кто уже писал в чат до появления таблицы users
 db.execute("""INSERT OR IGNORE INTO users
@@ -407,8 +414,36 @@ _battle_seq = 0
 
 
 # ---------- сбор: личный ready check со сводкой в группе ----------
-GATHERS: dict[int, dict] = {}       # активные сборы, живут в памяти
+GATHERS: dict[int, dict] = {}       # кэш активных сборов из SQLite
 ACTIVE_GATHERS: dict[int, int] = {} # chat_id -> gather_id
+
+for row in db.execute(
+    "SELECT gather_id, chat_id, message_id, owner, title, chat_title, status_json, names_json FROM gathers WHERE active=1"
+):
+    gather_id, chat_id, message_id, owner, title, chat_title, status_json, names_json = row
+    g = {
+        "id": gather_id,
+        "chat": chat_id,
+        "message_id": message_id,
+        "owner": owner,
+        "title": title,
+        "chat_title": chat_title,
+        "status": {int(uid): status for uid, status in json.loads(status_json).items()},
+        "names": {int(uid): name for uid, name in json.loads(names_json).items()},
+    }
+    GATHERS[gather_id] = g
+    ACTIVE_GATHERS[chat_id] = gather_id
+
+
+def save_gather(g: dict):
+    db.execute(
+        """INSERT OR REPLACE INTO gathers
+           (gather_id, chat_id, message_id, owner, title, chat_title, status_json, names_json, active)
+           VALUES (?,?,?,?,?,?,?,?,1)""",
+        (g["id"], g["chat"], g["message_id"], g["owner"], g["title"], g["chat_title"],
+         json.dumps(g["status"], ensure_ascii=False), json.dumps(g["names"], ensure_ascii=False)),
+    )
+    db.commit()
 
 
 def gather_text(g: dict, closed: bool = False) -> str:
@@ -437,6 +472,16 @@ def gather_keyboard(gather_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([[
         InlineKeyboardButton("⏹ Закрыть сбор", callback_data=f"gatherclose:{gather_id}")
     ]])
+
+
+async def update_gather_message(bot, g: dict, closed: bool = False):
+    await bot.edit_message_text(
+        chat_id=g["chat"],
+        message_id=g["message_id"],
+        text=gather_text(g, closed=closed),
+        parse_mode=ParseMode.HTML,
+        reply_markup=None if closed else gather_keyboard(g["id"]),
+    )
 
 
 def gather_reply_keyboard(gather_id: int) -> InlineKeyboardMarkup:
@@ -482,9 +527,11 @@ async def gather(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     }
     GATHERS[gather_id] = g
     ACTIVE_GATHERS[chat.id] = gather_id
-    g["message"] = await msg.reply_text(
+    status_message = await msg.reply_text(
         gather_text(g), parse_mode=ParseMode.HTML, reply_markup=gather_keyboard(gather_id),
     )
+    g["message_id"] = status_message.message_id
+    save_gather(g)
 
     for uid, _ in participants:
         try:
@@ -497,9 +544,8 @@ async def gather(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         except Exception as e:
             logging.info("Не удалось отправить ready check пользователю %s: %s", uid, e)
             g["status"][uid] = "unreachable"
-    await g["message"].edit_text(
-        gather_text(g), parse_mode=ParseMode.HTML, reply_markup=gather_keyboard(gather_id),
-    )
+    save_gather(g)
+    await update_gather_message(ctx.bot, g)
 
 
 async def gather_click(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -517,10 +563,9 @@ async def gather_click(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await q.answer("Этот сбор не предназначен для тебя.", show_alert=True)
         return
     g["status"][uid] = answer
+    save_gather(g)
     await q.answer("Ответ обновлён" if answer == "ready" else "Ответ записан")
-    await g["message"].edit_text(
-        gather_text(g), parse_mode=ParseMode.HTML, reply_markup=gather_keyboard(int(gather_id)),
-    )
+    await update_gather_message(ctx.bot, g)
 
 
 async def gather_close(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -528,14 +573,18 @@ async def gather_close(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     gather_id = int(q.data.split(":")[1])
     g = GATHERS.get(gather_id)
     if not g or ACTIVE_GATHERS.get(g["chat"]) != gather_id:
-        await q.answer("Этот сбор уже закрыт.")
+        await q.answer("Сбор уже не активен. Убираю старую кнопку.")
+        if q.message:
+            try:
+                await q.message.edit_reply_markup(reply_markup=None)
+            except Exception:
+                pass
         return
-    if q.from_user.id != g["owner"]:
-        await q.answer("Закрыть сбор может тот, кто его создал.", show_alert=True)
-        return
-    ACTIVE_GATHERS.pop(g["chat"], None)
     await q.answer("Сбор закрыт")
-    await g["message"].edit_text(gather_text(g, closed=True), parse_mode=ParseMode.HTML)
+    await update_gather_message(ctx.bot, g, closed=True)
+    db.execute("UPDATE gathers SET active=0 WHERE gather_id=?", (gather_id,))
+    db.commit()
+    ACTIVE_GATHERS.pop(g["chat"], None)
     GATHERS.pop(gather_id, None)
 
 
