@@ -576,7 +576,13 @@ async def gather_close(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await q.answer("Сбор уже не активен. Убираю старую кнопку.")
         if q.message:
             try:
-                await q.message.edit_reply_markup(reply_markup=None)
+                old_text = q.message.text_html or q.message.text or "Сбор"
+                if "Сбор закрыт" not in old_text:
+                    await q.message.edit_text(
+                        old_text + "\n\n🔒 <b>Сбор закрыт.</b>", parse_mode=ParseMode.HTML,
+                    )
+                else:
+                    await q.message.edit_reply_markup(reply_markup=None)
             except Exception:
                 pass
         return
