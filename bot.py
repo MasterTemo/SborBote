@@ -406,6 +406,139 @@ BATTLES: dict[int, dict] = {}   # активные батлы, живут в п�
 _battle_seq = 0
 
 
+# ---------- сбор: личный ready check со сводкой в группе ----------
+GATHERS: dict[int, dict] = {}       # активные сборы, живут в памяти
+ACTIVE_GATHERS: dict[int, int] = {} # chat_id -> gather_id
+
+
+def gather_text(g: dict, closed: bool = False) -> str:
+    groups = (
+        ("ready", "✅ Готовы"),
+        ("no", "❌ Не смогут"),
+        ("pending", "⏳ Не ответили"),
+        ("unreachable", "⚠️ ЛС недоступны"),
+    )
+    lines = [f"📣 <b>СБОР: {escape(g['title'])}</b>", ""]
+    for key, label in groups:
+        ids = [uid for uid, status in g["status"].items() if status == key]
+        names = [escape(g["names"].get(uid, str(uid))[:32]) for uid in ids[:12]]
+        extra = len(ids) - len(names)
+        detail = ", ".join(names) + (f" и ещё {extra}" if extra > 0 else "")
+        lines.append(f"{label}: <b>{len(ids)}</b>" + (f" — {detail}" if detail else ""))
+    lines.extend(["", "Список отмечается по ответам в ЛС. Проверка рассылается участникам, которых бот уже видел."])
+    if any(status == "unreachable" for status in g["status"].values()) and not closed:
+        lines.append("Чтобы получить ЛС от бота, участникам нужно сначала открыть его и нажать /start.")
+    if closed:
+        lines.append("\n🔒 <b>Сбор закрыт.</b>")
+    return "\n".join(lines)
+
+
+def gather_keyboard(gather_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("⏹ Закрыть сбор", callback_data=f"gatherclose:{gather_id}")
+    ]])
+
+
+def gather_reply_keyboard(gather_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ Буду", callback_data=f"gather:{gather_id}:ready")],
+        [InlineKeyboardButton("❌ Не смогу", callback_data=f"gather:{gather_id}:no")],
+    ])
+
+
+async def gather(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    msg, chat, user = update.effective_message, update.effective_chat, update.effective_user
+    if chat.type == "private":
+        await msg.reply_text("Сбор запускается в общем чате: /сбор [название или повод].")
+        return
+    active_id = ACTIVE_GATHERS.get(chat.id)
+    if active_id is not None and active_id in GATHERS:
+        await msg.reply_text("В этом чате уже идёт сбор. Закрой его кнопкой в сводке, затем создай новый.")
+        return
+
+    title = (msg.text or "").split(maxsplit=1)
+    title = title[1].strip() if len(title) > 1 and title[1].strip() else "Кто будет?"
+    participants = db.execute(
+        """SELECT uc.user_id, COALESCE(u.name, CAST(uc.user_id AS TEXT))
+           FROM user_chats uc LEFT JOIN users u ON u.user_id=uc.user_id
+           WHERE uc.chat_id=? ORDER BY COALESCE(u.name, '')""",
+        (chat.id,),
+    ).fetchall()
+    if not participants:
+        await msg.reply_text("Пока не знаю участников. Пусть каждый напишет /chat в группе, затем повтори сбор.")
+        return
+
+    gather_id = random.randrange(100_000_000, 1_000_000_000)
+    while gather_id in GATHERS:
+        gather_id = random.randrange(100_000_000, 1_000_000_000)
+    g = {
+        "id": gather_id,
+        "chat": chat.id,
+        "chat_title": chat.title or str(chat.id),
+        "title": title,
+        "owner": user.id,
+        "status": {uid: "pending" for uid, _ in participants},
+        "names": {uid: name for uid, name in participants},
+    }
+    GATHERS[gather_id] = g
+    ACTIVE_GATHERS[chat.id] = gather_id
+    g["message"] = await msg.reply_text(
+        gather_text(g), parse_mode=ParseMode.HTML, reply_markup=gather_keyboard(gather_id),
+    )
+
+    for uid, _ in participants:
+        try:
+            await ctx.bot.send_message(
+                uid,
+                f"📣 <b>Проверка готовности</b>\nГруппа: <b>{escape(g['chat_title'])}</b>\nСбор: <b>{escape(title)}</b>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=gather_reply_keyboard(gather_id),
+            )
+        except Exception as e:
+            logging.info("Не удалось отправить ready check пользователю %s: %s", uid, e)
+            g["status"][uid] = "unreachable"
+    await g["message"].edit_text(
+        gather_text(g), parse_mode=ParseMode.HTML, reply_markup=gather_keyboard(gather_id),
+    )
+
+
+async def gather_click(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    _, gather_id, answer = q.data.split(":")
+    if answer not in ("ready", "no"):
+        await q.answer("Неизвестный ответ.", show_alert=True)
+        return
+    g = GATHERS.get(int(gather_id))
+    if not g or ACTIVE_GATHERS.get(g["chat"]) != int(gather_id):
+        await q.answer("Этот сбор уже закрыт.", show_alert=True)
+        return
+    uid = q.from_user.id
+    if uid not in g["status"]:
+        await q.answer("Этот сбор не предназначен для тебя.", show_alert=True)
+        return
+    g["status"][uid] = answer
+    await q.answer("Ответ обновлён" if answer == "ready" else "Ответ записан")
+    await g["message"].edit_text(
+        gather_text(g), parse_mode=ParseMode.HTML, reply_markup=gather_keyboard(int(gather_id)),
+    )
+
+
+async def gather_close(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    gather_id = int(q.data.split(":")[1])
+    g = GATHERS.get(gather_id)
+    if not g or ACTIVE_GATHERS.get(g["chat"]) != gather_id:
+        await q.answer("Этот сбор уже закрыт.")
+        return
+    if q.from_user.id != g["owner"]:
+        await q.answer("Закрыть сбор может тот, кто его создал.", show_alert=True)
+        return
+    ACTIVE_GATHERS.pop(g["chat"], None)
+    await q.answer("Сбор закрыт")
+    await g["message"].edit_text(gather_text(g, closed=True), parse_mode=ParseMode.HTML)
+    GATHERS.pop(gather_id, None)
+
+
 async def track_user(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """Запоминает пользователя и группы, чтобы ЛС-команды знали нужный баланс."""
     u = update.effective_user
@@ -1150,6 +1283,10 @@ def help_text() -> str:
         f"🏳️ Слиться можно, но это стоит <b>{FLEE_PENALTY}%</b> твоих хуев — они просто сгорают. "
         f"Если за {BATTLE_TIMEOUT // 60} мин кто-то не выбрал — батл отменяется без штрафа.\n"
         "\n"
+        "📣 <b>Сбор</b>\n"
+        "В общем чате: <code>/сбор [повод]</code> — бот отправит участникам проверку в ЛС, а ответы обновит в сводке. "
+        "Создатель закрывает сбор кнопкой под сводкой.\n"
+        "\n"
         f"🎰 <b>Рулетка</b> — {ROULETTE_DAILY} крутки в сутки\n"
         "В ЛС: <code>/roulette 5 red</code> — ставка на 🔴 красное или ⚫️ чёрное "
         f"(×{ROULETTE_COLOR_X}) или на 🟢 зеро (×{ROULETTE_ZERO_X}). "
@@ -1247,6 +1384,7 @@ async def post_init(app: Application):
         BotCommand("today", "Итоги дня"),
         BotCommand("mudrost", "Случайная мудрость из чата"),
         BotCommand("battle", "Вызвать на батл: /battle @ник"),
+        BotCommand("gather", "Сбор: разослать проверку готовности"),
         BotCommand("boss", "Призвать босса (админы)"),
     ], scope=BotCommandScopeAllGroupChats())
 
@@ -1262,6 +1400,10 @@ def main():
     app.add_handler(CommandHandler("pudge", pudge))
     app.add_handler(CommandHandler("boss", boss_cmd))
     app.add_handler(CallbackQueryHandler(boss_click, pattern=r"^boss:"))
+    app.add_handler(CommandHandler("gather", gather))
+    app.add_handler(MessageHandler(filters.Regex(r"(?i)^/сбор(?:@\w+)?(?:\s|$)"), gather))
+    app.add_handler(CallbackQueryHandler(gather_click, pattern=r"^gather:\d+:(ready|no)$"))
+    app.add_handler(CallbackQueryHandler(gather_close, pattern=r"^gatherclose:\d+$"))
     app.add_handler(MessageHandler(filters.Regex(r"(?i)^/пудж"), pudge))
     for text, handler in ((BTN_BATTLE, battle_menu), (BTN_WISDOM, wisdom_menu),
                           (BTN_TOP, top), (BTN_TODAY, today_cmd), (BTN_HELP, start)):
