@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 from telegram import (
     Update, BotCommand, BotCommandScopeAllGroupChats, BotCommandScopeAllPrivateChats,
     MessageEntity, InlineKeyboardButton, InlineKeyboardMarkup,
-    ReplyKeyboardMarkup, ReplyKeyboardRemove,
+    ReplyKeyboardRemove,
 )
 from telegram.constants import ParseMode
 from telegram.ext import (
@@ -1063,11 +1063,6 @@ BTN_ROLL, BTN_ROUL, BTN_BATTLE = "🎲 Я справлюсь", "🎰 Рулет�
 BTN_PUDGE = "🪝 Пудж"
 BTN_HIDE = "🙈 Скрыть меню"
 BTN_WISDOM, BTN_TOP, BTN_TODAY, BTN_HELP = "📜 Мудрость", "🏆 Топ", "📅 Сегодня", "❓ Помощь"
-MAIN_KEYBOARD = ReplyKeyboardMarkup(
-    [[BTN_ROLL, BTN_PUDGE], [BTN_ROUL, BTN_BATTLE, BTN_WISDOM], [BTN_TOP, BTN_TODAY, BTN_HELP], [BTN_HIDE]],
-    resize_keyboard=True, is_persistent=True,
-    selective=True,   # видит только тот, кому бот ответил (кто вызвал /menu)
-)
 CANCEL = "✖️ Отмена"
 BUTTON_TEXTS = {BTN_HIDE, BTN_PUDGE, BTN_ROLL, BTN_ROUL, BTN_BATTLE, BTN_WISDOM, BTN_TOP, BTN_TODAY, BTN_HELP}
 
@@ -1349,19 +1344,20 @@ async def daily_report(ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def clear_shared_keyboard(app: Application):
-    """Один раз убирает старую общую панель, которая была видна всему чату."""
-    if db.execute("SELECT 1 FROM meta WHERE key='shared_kb_cleared'").fetchone():
+    """Снимает устаревшие reply-кнопки у всех участников каждой группы."""
+    marker = "group_reply_keyboard_removed_v2"
+    if db.execute("SELECT 1 FROM meta WHERE key=?", (marker,)).fetchone():
         return
     for (chat_id,) in db.execute("SELECT chat_id FROM chats").fetchall():
         try:
             await app.bot.send_message(
                 chat_id,
-                "🔧 Управление накоплениями переехало в ЛС боту. Напиши /chat здесь, затем открой бота.",
-                reply_markup=ReplyKeyboardRemove(),
+                "Устаревшие кнопки управления убраны. Для действий в чате используй команды.",
+                reply_markup=ReplyKeyboardRemove(selective=False),
             )
         except Exception as e:
-            logging.warning("Не смог убрать панель в %s: %s", chat_id, e)
-    db.execute("INSERT INTO meta VALUES ('shared_kb_cleared', '1')")
+            logging.warning("Не смог убрать старые кнопки в %s: %s", chat_id, e)
+    db.execute("INSERT INTO meta VALUES (?, '1')", (marker,))
     db.commit()
 
 
