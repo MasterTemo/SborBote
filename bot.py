@@ -1399,21 +1399,45 @@ async def daily_report(ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def clear_shared_keyboard(app: Application):
-    """Снимает устаревшие reply-кнопки у всех участников каждой группы."""
-    marker = "group_reply_keyboard_removed_v2"
-    if db.execute("SELECT 1 FROM meta WHERE key=?", (marker,)).fetchone():
-        return
+    """Снимает адресные reply-кнопки у всех известных участников каждой группы."""
     for (chat_id,) in db.execute("SELECT chat_id FROM chats").fetchall():
+        marker = f"group_reply_keyboard_removed_v3:{chat_id}"
+        if db.execute("SELECT 1 FROM meta WHERE key=?", (marker,)).fetchone():
+            continue
+        people = db.execute(
+            """SELECT uc.user_id, COALESCE(u.name, CAST(uc.user_id AS TEXT))
+               FROM user_chats uc LEFT JOIN users u ON u.user_id=uc.user_id
+               WHERE uc.chat_id=? ORDER BY uc.user_id""",
+            (chat_id,),
+        ).fetchall()
+        succeeded = True
         try:
-            await app.bot.send_message(
-                chat_id,
-                "Устаревшие кнопки управления убраны. Для действий в чате используй команды.",
-                reply_markup=ReplyKeyboardRemove(selective=False),
-            )
+            if not people:
+                await app.bot.send_message(
+                    chat_id,
+                    "Устаревшие кнопки управления убраны.",
+                    reply_markup=ReplyKeyboardRemove(selective=False),
+                )
+            else:
+                # The old keyboard was selective, so target each known member explicitly.
+                for offset in range(0, len(people), 30):
+                    chunk = people[offset:offset + 30]
+                    mentions = ", ".join(
+                        f'<a href="tg://user?id={uid}">{escape(name[:32])}</a>'
+                        for uid, name in chunk
+                    )
+                    await app.bot.send_message(
+                        chat_id,
+                        f"Убираю старое меню: {mentions}.",
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=ReplyKeyboardRemove(selective=True),
+                    )
         except Exception as e:
+            succeeded = False
             logging.warning("Не смог убрать старые кнопки в %s: %s", chat_id, e)
-    db.execute("INSERT INTO meta VALUES (?, '1')", (marker,))
-    db.commit()
+        if succeeded:
+            db.execute("INSERT OR REPLACE INTO meta VALUES (?, '1')", (marker,))
+            db.commit()
 
 
 async def post_init(app: Application):
