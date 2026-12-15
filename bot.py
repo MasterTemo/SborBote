@@ -51,6 +51,8 @@ BOSS_HP_MIN, BOSS_HP_MAX = 30, 65   # HP босса = случайно от 30% 
 BOSS_WIN_BONUS = 30     # +% участникам при победе
 BOSS_LOSS_FIGHTER = 10  # −% участникам при поражении
 BOSS_LOSS_AFK = 20      # −% тем, кто не вписался, при поражении
+NEWYEAR_BONUS = 500
+NEWYEAR_ADMIN = "m_temo"
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
@@ -1119,6 +1121,53 @@ async def boss_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text(err)
 
 
+async def newyear_bonus(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Однократный новогодний бонус участникам группы; только @M_Temo-админ."""
+    chat, user, msg = update.effective_chat, update.effective_user, update.effective_message
+    if chat.type not in ("group", "supergroup"):
+        await msg.reply_text("Команда работает только в общем чате.")
+        return
+    if (user.username or "").lower() != NEWYEAR_ADMIN:
+        await msg.reply_text("Эту команду может запустить только @M_Temo.")
+        return
+    member = await ctx.bot.get_chat_member(chat.id, user.id)
+    if member.status not in ("administrator", "creator"):
+        await msg.reply_text("Для запуска @M_Temo должен быть администратором этой группы.")
+        return
+
+    marker = f"newyear_2027:{chat.id}"
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        if db.execute("SELECT 1 FROM meta WHERE key=?", (marker,)).fetchone():
+            db.rollback()
+            await msg.reply_text("Новогодние +500 в этой группе уже начисляли 🎄")
+            return
+        participants = db.execute(
+            "SELECT user_id FROM user_chats WHERE chat_id=? ORDER BY user_id", (chat.id,)
+        ).fetchall()
+        if not participants:
+            db.rollback()
+            await msg.reply_text("Пока не нашёл участников. Пусть они напишут что-нибудь боту в этой группе.")
+            return
+        for (user_id,) in participants:
+            db.execute(
+                "INSERT INTO adjustments VALUES (?,?,?,?,?)",
+                (chat.id, user_id, today(), NEWYEAR_BONUS, "newyear_2027"),
+            )
+        db.execute("INSERT INTO meta VALUES (?, '1')", (marker,))
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    await msg.reply_text(
+        f"🎄 С наступающим Новым 2027 годом! Каждому из {len(participants)} участников, "
+        f"которых бот знает в этой группе, начислено по <b>{NEWYEAR_BONUS}</b> хуев. "
+        "Пусть запас растёт, а боссов ждёт разгром!",
+        parse_mode=ParseMode.HTML,
+    )
+
+
 def finish_raid(r: dict, won: bool) -> list[str]:
     """Начисляет награды/штрафы, возвращает строки с итогами."""
     chat_id, d, out = r["chat"], today(), []
@@ -1534,6 +1583,7 @@ async def post_init(app: Application):
         BotCommand("battle", "Вызвать на батл: /battle @ник"),
         BotCommand("gather", "Сбор: разослать проверку готовности"),
         BotCommand("boss", "Призвать босса (админы)"),
+        BotCommand("newyear", "Новогодние +500 участникам (@M_Temo)"),
     ], scope=BotCommandScopeAllGroupChats())
 
 
@@ -1547,6 +1597,7 @@ def main():
     # Команды накоплений доступны только в ЛС.
     app.add_handler(CommandHandler("pudge", pudge))
     app.add_handler(CommandHandler("boss", boss_cmd))
+    app.add_handler(CommandHandler("newyear", newyear_bonus))
     app.add_handler(CallbackQueryHandler(boss_click, pattern=r"^boss:"))
     app.add_handler(CommandHandler("gather", gather))
     app.add_handler(MessageHandler(filters.Regex(r"(?i)^/сбор(?:@\w+)?(?:\s|$)"), gather))
